@@ -2,7 +2,7 @@ import {test} from "node:test"; import assert from "node:assert";
 import {initialMatch,matchMove,resign,proposeRematch,respondRematch,disconnect,reconnect,tick,DISCONNECT_GRACE_MS,TURN_MS} from "../src/connect-four-match.js";
 function winState(){let s=initialMatch(0);const seq=[["host",0],["guest",1],["host",0],["guest",1],["host",0],["guest",1],["host",0]];
  for(const[p,c]of seq)s=matchMove(s,p,c,0);return s;}
-test("rematch after win: loser starts",()=>{let s=winState();assert.equal(s.result.winner,"host");
+test("rematch after win: starter alternates",()=>{let s=winState();assert.equal(s.result.winner,"host");
  s=proposeRematch(s,"guest");s=respondRematch(s,"host",true,1000);
  assert.equal(s.turn,"guest");assert.equal(s.game.moveCount,0);assert.equal(s.result,null);});
 test("rematch decline clears proposal",()=>{let s=proposeRematch(winState(),"host");
@@ -16,7 +16,5 @@ test("reconnect before 120s resumes with snapshot",()=>{let s=matchMove(initialM
 test("reconnect after 120s forfeits; tick also forfeits",()=>{let s=disconnect(initialMatch(0),"guest",0);
  assert.equal(reconnect(s,"guest",DISCONNECT_GRACE_MS+1).state.result.reason,"disconnect");
  assert.equal(tick(s,DISCONNECT_GRACE_MS+1).result.winner,"host");});
-test("turn timer expiry, reset on move, paused while disconnected",()=>{
- let s=initialMatch(0);assert.equal(tick(s,TURN_MS+1).result.reason,"timeout");
- s=matchMove(s,"host",0,TURN_MS-1);assert.equal(tick(s,TURN_MS+1).result,null);
- s=disconnect(s,"guest",TURN_MS);assert.equal(tick(s,TURN_MS+30000).result,null);});
+test("no turn timer in v1 (design doc)",()=>{let s=initialMatch(0);
+ assert.equal(tick(s,10_000_000).result,null);});
