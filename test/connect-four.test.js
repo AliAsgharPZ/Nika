@@ -5,7 +5,7 @@ import {
   applyConnectFourMove,
 } from "../src/connect-four.js";
 // Slice-1 session core, to prove the reducer plugs into the real session.
-import { NikaSession } from "../../2026-12-18-nika-slice1/src/session.js";
+import { NikaSession } from "../src/session.js";
 
 const play = (columns) => {
   let state = initialConnectFourState();
