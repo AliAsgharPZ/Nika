@@ -25,6 +25,7 @@ export class LineDecoder {
     const lines = [];
     let i;
     while ((i = this.#buf.indexOf("\n")) >= 0) {
+      if (i > MAX_FRAME) throw fail("transport.frame_too_large", `Frame exceeds ${MAX_FRAME} bytes.`);
       const line = this.#buf.slice(0, i).trim();
       this.#buf = this.#buf.slice(i + 1);
       if (line) lines.push(line);
@@ -80,6 +81,7 @@ class TcpPeer {
             type: "bye", sessionId: this.session.sessionId,
             payload: { reason: err.code ?? "session.invalid" },
           }));
+          this.closed = true;
           this.socket.end();
           this.onError(err);
         }
