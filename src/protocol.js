@@ -93,3 +93,114 @@ export function decodeMessage(text) {
   }
   return validateEnvelope(env);
 }
+
+// --- Protocol step: stateVersion/move dedupe, resume token, ping/pong ---
+// Additive to slice 1 (existing types unchanged). Host is authoritative:
+// a move is accepted only against the current stateVersion and only once
+// per moveId; a snapshot carries a hash so a guest can detect divergence
+// and request resync instead of applying stale state.
+
+export const STEP_MESSAGE_TYPES = Object.freeze([
+  "move_request",
+  "state_snapshot",
+  "resume_request",
+]);
+
+/** FNV-1a 32-bit over UTF-8, 8 hex chars. Divergence check, not security. */
+export function hashState(text) {
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(String(text))) {
+    hash ^= byte;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+export function makeStateSnapshot({ sessionId, seq = 0, stateVersion, board, turn, status }) {
+  if (!Number.isInteger(stateVersion) || stateVersion < 0) {
+    throw fail("message.invalid", "stateVersion must be a non-negative integer.");
+  }
+  if (typeof board !== "string" || board.length !== 42 || /[^012]/.test(board)) {
+    throw fail("message.invalid", "board must be 42 chars of 0/1/2.");
+  }
+  const payload = {
+    stateVersion, board, turn, status,
+    stateHash: hashState(`${stateVersion}:${board}:${turn}:${status}`),
+  };
+  return { v: PROTOCOL_VERSION, type: "state_snapshot", sessionId, seq, payload };
+}
+
+export function verifyStateSnapshot(env) {
+  if (env?.type !== "state_snapshot" || env.payload === null || typeof env.payload !== "object") {
+    throw fail("message.invalid", "Not a state_snapshot envelope.");
+  }
+  const { stateVersion, board, turn, status, stateHash } = env.payload;
+  const expected = hashState(`${stateVersion}:${board}:${turn}:${status}`);
+  if (stateHash !== expected) {
+    throw fail("message.hash_mismatch", "Snapshot hash mismatch; request resync.");
+  }
+  return env.payload;
+}
+
+/** Host-side gate: dedupe by moveId, reject stale stateVersion. */
+export class MoveGate {
+  #seen = new Map();
+  submit({ moveId, stateVersion }, currentVersion) {
+    if (typeof moveId !== "string" || moveId.length === 0) {
+      throw fail("message.invalid", "moveId is required.");
+    }
+    if (this.#seen.has(moveId)) {
+      return { status: "duplicate", stateVersion: this.#seen.get(moveId) };
+    }
+    if (stateVersion !== currentVersion) {
+      return { status: "stale", stateVersion: currentVersion };
+    }
+    const nextVersion = currentVersion + 1;
+    this.#seen.set(moveId, nextVersion);
+    return { status: "accepted", stateVersion: nextVersion };
+  }
+  get size() { return this.#seen.size; }
+}
+
+/** 128-bit resume token (hex). Only its SHA-256 hash is stored by host. */
+export function generateResumeToken() {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function hashResumeToken(token) {
+  const digest = await globalThis.crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(String(token)),
+  );
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function verifyResumeToken(token, expectedHash) {
+  if (typeof token !== "string" || typeof expectedHash !== "string") return false;
+  const actual = await hashResumeToken(token);
+  if (actual.length !== expectedHash.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expectedHash.charCodeAt(i);
+  return diff === 0;
+}
+
+/** Ping every 2s; link is unstable after 6s without pong (design v1). */
+export class PingTracker {
+  #lastPongAt;
+  #lastPingAt = null;
+  constructor({ intervalMs = 2000, unstableMs = 6000, now = () => Date.now() } = {}) {
+    this.intervalMs = intervalMs;
+    this.unstableMs = unstableMs;
+    this.now = now;
+    this.#lastPongAt = now();
+  }
+  pingSent() { this.#lastPingAt = this.now(); }
+  pongReceived() { this.#lastPongAt = this.now(); }
+  shouldPing() {
+    return this.#lastPingAt === null || this.now() - this.#lastPingAt >= this.intervalMs;
+  }
+  status() {
+    return this.now() - this.#lastPongAt > this.unstableMs ? "unstable" : "ok";
+  }
+}
