@@ -204,3 +204,189 @@ export class PingTracker {
     return this.now() - this.#lastPongAt > this.unstableMs ? "unstable" : "ok";
   }
 }
+
+// --- Design envelope integration (Vivaldi v1 §6.1) ---
+// Additive: the slice-1 envelope above ({v,type,sessionId,seq,payload})
+// keeps working unchanged. This is the design wire shape
+// {protocolVersion,type,sessionId,messageId,sentAtMs,payload} with the
+// 19 design types. Rules from the design: messageId is unique per
+// message and a receiver never executes a duplicate twice; sentAtMs is
+// diagnostics only (phone clocks may differ, never used for ordering
+// or game rules); an unknown type or incompatible protocolVersion must
+// not crash the app — it gets an ERROR reply with a clear code.
+
+export const DESIGN_MESSAGE_TYPES = Object.freeze([
+  "HELLO", "WELCOME", "JOIN_REJECTED", "READY", "GAME_START",
+  "MOVE_REQUEST", "MOVE_APPLIED", "MOVE_REJECTED", "STATE_REQUEST",
+  "STATE_SNAPSHOT", "RESIGN", "GAME_END", "REMATCH_REQUEST",
+  "REMATCH_RESPONSE", "PING", "PONG", "RESUME_REQUEST", "LEAVE",
+  "ERROR",
+]);
+
+function newMessageId() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function makeDesignEnvelope({
+  type, sessionId, messageId = newMessageId(),
+  sentAtMs = Date.now(), payload = {},
+} = {}) {
+  const env = {
+    protocolVersion: PROTOCOL_VERSION, type, sessionId,
+    messageId, sentAtMs, payload,
+  };
+  validateDesignEnvelope(env);
+  return env;
+}
+
+/** Throws with a stable code: message.invalid / .version / .unknown_type. */
+export function validateDesignEnvelope(env) {
+  if (env === null || typeof env !== "object" || Array.isArray(env)) {
+    throw fail("message.invalid", "Envelope must be an object.");
+  }
+  if (env.protocolVersion !== PROTOCOL_VERSION) {
+    throw fail("message.version",
+      `Unsupported protocol version: ${env.protocolVersion}`);
+  }
+  if (!DESIGN_MESSAGE_TYPES.includes(env.type)) {
+    throw fail("message.unknown_type", `Unknown message type: ${env.type}`);
+  }
+  if (typeof env.sessionId !== "string" || env.sessionId.length === 0) {
+    throw fail("message.invalid", "sessionId is required.");
+  }
+  if (typeof env.messageId !== "string" || env.messageId.length === 0) {
+    throw fail("message.invalid", "messageId is required.");
+  }
+  if (!Number.isFinite(env.sentAtMs) || env.sentAtMs < 0) {
+    throw fail("message.invalid", "sentAtMs must be a non-negative number.");
+  }
+  if (env.payload === null || typeof env.payload !== "object"
+      || Array.isArray(env.payload)) {
+    throw fail("message.invalid", "payload must be an object.");
+  }
+  return env;
+}
+
+export function encodeDesignMessage(env) {
+  validateDesignEnvelope(env);
+  return JSON.stringify(env);
+}
+
+export function decodeDesignMessage(text) {
+  let env;
+  try {
+    env = JSON.parse(text);
+  } catch {
+    throw fail("message.invalid", "Message is not valid JSON.");
+  }
+  return validateDesignEnvelope(env);
+}
+
+/** ERROR reply envelope; payload carries the stable code + inReplyTo. */
+export function makeErrorEnvelope({
+  sessionId, code, message, inReplyTo = null,
+  messageId = newMessageId(), sentAtMs = Date.now(),
+} = {}) {
+  if (typeof code !== "string" || code.length === 0) {
+    throw fail("message.invalid", "error code is required.");
+  }
+  return makeDesignEnvelope({
+    type: "ERROR", sessionId, messageId, sentAtMs,
+    payload: { code, message: String(message ?? code), inReplyTo },
+  });
+}
+
+/**
+ * Receive path that never throws on peer input: returns
+ * { ok: true, envelope } or { ok: false, error } where error is an
+ * ERROR envelope to send back (design: unknown/incompatible input
+ * must not crash the app). sessionId is only a fallback for the
+ * ERROR reply when the incoming text carries none.
+ */
+export function tryDecodeDesignMessage(text, { sessionId = "unknown" } = {}) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, error: makeErrorEnvelope({
+      sessionId, code: "message.invalid",
+      message: "Message is not valid JSON.",
+    }) };
+  }
+  try {
+    return { ok: true, envelope: validateDesignEnvelope(parsed) };
+  } catch (err) {
+    const replySession = typeof parsed?.sessionId === "string"
+      && parsed.sessionId.length > 0 ? parsed.sessionId : sessionId;
+    return { ok: false, error: makeErrorEnvelope({
+      sessionId: replySession,
+      code: err.code ?? "message.invalid",
+      message: err.message,
+      inReplyTo: typeof parsed?.messageId === "string"
+        ? parsed.messageId : null,
+    }) };
+  }
+}
+
+/**
+ * Receiver-side dedupe by messageId (design §6.1). Bounded FIFO:
+ * once maxEntries ids are remembered the oldest is evicted, so a
+ * long match cannot grow memory without limit.
+ */
+export class MessageGate {
+  #seen = new Map();
+  constructor({ maxEntries = 1024 } = {}) {
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw fail("message.invalid", "maxEntries must be a positive integer.");
+    }
+    this.maxEntries = maxEntries;
+  }
+  /** env is validated first; returns {status:"accepted"|"duplicate"}. */
+  check(env) {
+    validateDesignEnvelope(env);
+    if (this.#seen.has(env.messageId)) return { status: "duplicate" };
+    this.#seen.set(env.messageId, true);
+    if (this.#seen.size > this.maxEntries) {
+      this.#seen.delete(this.#seen.keys().next().value);
+    }
+    return { status: "accepted" };
+  }
+  get size() { return this.#seen.size; }
+}
+
+// Slice-1 type -> design type, for upgrading envelopes already
+// produced by session.js/transport.js onto the design wire shape.
+export const LEGACY_TO_DESIGN_TYPE = Object.freeze({
+  hello: "HELLO",
+  welcome: "WELCOME",
+  move: "MOVE_REQUEST",
+  snapshot: "STATE_SNAPSHOT",
+  move_request: "MOVE_REQUEST",
+  state_snapshot: "STATE_SNAPSHOT",
+  resume_request: "RESUME_REQUEST",
+  ping: "PING",
+  pong: "PONG",
+  bye: "LEAVE",
+});
+
+/** Convert a slice-1 envelope to the design shape; seq rides in payload. */
+export function upgradeEnvelope(env, { messageId, sentAtMs } = {}) {
+  const type = LEGACY_TO_DESIGN_TYPE[env?.type];
+  if (!type) {
+    throw fail("message.unknown_type", `Unknown message type: ${env?.type}`);
+  }
+  const base = env.payload !== null && typeof env.payload === "object"
+    && !Array.isArray(env.payload) ? env.payload : { data: env.payload ?? null };
+  return makeDesignEnvelope({
+    type,
+    sessionId: env.sessionId,
+    ...(messageId !== undefined ? { messageId } : {}),
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
+    payload: { ...base, seq: env.seq ?? 0 },
+  });
+}
