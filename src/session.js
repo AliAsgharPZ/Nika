@@ -93,6 +93,9 @@ export class NikaSession {
   /** Guest resync: replace local state with the host's snapshot. */
   acceptSnapshot(env) {
     validateEnvelope(env);
+    if (this.role !== "guest" || !["joining", "connected"].includes(this.phase)) {
+      throw fail("session.invalid_state", "Only a joining or connected guest can accept a snapshot.");
+    }
     if (env.type !== "snapshot" || env.sessionId !== this.sessionId) {
       throw fail("session.invalid", "Expected snapshot for this session.");
     }
@@ -127,6 +130,10 @@ export class NikaSession {
     this.#requireConnected();
     if (env.type !== "move" || env.sessionId !== this.sessionId) {
       throw fail("session.invalid", "Expected move for this session.");
+    }
+    const remote = this.role === "host" ? "guest" : "host";
+    if (env.payload?.player !== remote) {
+      throw fail("move.forged_player", `Remote move must be from ${remote}.`);
     }
     if (env.seq < this.nextSeq) throw fail("move.duplicate", `Move ${env.seq} already applied.`);
     if (env.seq > this.nextSeq) {
