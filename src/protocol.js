@@ -308,7 +308,9 @@ export function makeErrorEnvelope({
  * must not crash the app). sessionId is only a fallback for the
  * ERROR reply when the incoming text carries none.
  */
-export function tryDecodeDesignMessage(text, { sessionId = "unknown" } = {}) {
+export function tryDecodeDesignMessage(
+  text, { sessionId = "unknown", validatePayload = false } = {},
+) {
   let parsed = null;
   try {
     parsed = JSON.parse(text);
@@ -319,7 +321,10 @@ export function tryDecodeDesignMessage(text, { sessionId = "unknown" } = {}) {
     }) };
   }
   try {
-    return { ok: true, envelope: validateDesignEnvelope(parsed) };
+    const envelope = validatePayload
+      ? validateDesignMessage(parsed)
+      : validateDesignEnvelope(parsed);
+    return { ok: true, envelope };
   } catch (err) {
     const replySession = typeof parsed?.sessionId === "string"
       && parsed.sessionId.length > 0 ? parsed.sessionId : sessionId;
@@ -389,4 +394,302 @@ export function upgradeEnvelope(env, { messageId, sentAtMs } = {}) {
     ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     payload: { ...base, seq: env.seq ?? 0 },
   });
+}
+
+// --- Per-type payload validation (design §6.3/§6.4) ---
+// Additive: validateDesignEnvelope above is unchanged, so existing
+// producers keep working. Receivers that want the full design
+// contract call validateDesignMessage(env), or pass
+// { validatePayload: true } to tryDecodeDesignMessage. Extra payload
+// fields are allowed (forward compatibility); required fields must
+// be present and well-typed. Failures throw code
+// "message.payload_invalid" with err.field naming the bad field,
+// e.g. "payload.column" or "payload.state.board".
+
+export const DESIGN_STATUSES = Object.freeze([
+  "lobby", "playing", "paused_disconnected", "finished", "abandoned",
+]);
+export const DESIGN_END_REASONS = Object.freeze([
+  "connect_four", "draw", "resign", "disconnect_timeout", "abandoned",
+]);
+export const MOVE_REJECT_REASONS = Object.freeze([
+  "not_your_turn", "column_full", "invalid_column",
+  "game_finished", "stale_state",
+]);
+
+function payloadFail(field, message) {
+  const err = fail("message.payload_invalid", `${field}: ${message}`);
+  err.field = field;
+  return err;
+}
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+function reqString(p, key, field = `payload.${key}`) {
+  if (typeof p[key] !== "string" || p[key].length === 0) {
+    throw payloadFail(field, "required non-empty string.");
+  }
+  return p[key];
+}
+function reqInt(p, key, min, max, field = `payload.${key}`) {
+  const v = p[key];
+  if (!Number.isInteger(v) || v < min || (max !== undefined && v > max)) {
+    throw payloadFail(field,
+      `required integer in ${min}..${max === undefined ? "∞" : max}.`);
+  }
+  return v;
+}
+function reqBool(p, key) {
+  if (typeof p[key] !== "boolean") {
+    throw payloadFail(`payload.${key}`, "required boolean.");
+  }
+  return p[key];
+}
+/** Design §6.1: display name ≤20 chars, no control characters. */
+function checkPlayerName(name, field) {
+  if (typeof name !== "string" || name.length === 0 || name.length > 20
+      || /[\u0000-\u001f\u007f]/.test(name)) {
+    throw payloadFail(field,
+      "player name must be 1..20 chars without control characters.");
+  }
+}
+/** Player descriptor: bare id string, or {playerId|id, playerName|name?}. */
+function checkPlayer(v, field) {
+  if (typeof v === "string" && v.length > 0) return;
+  if (!isObj(v)) throw payloadFail(field, "player id or object required.");
+  const id = v.playerId ?? v.id;
+  if (typeof id !== "string" || id.length === 0) {
+    throw payloadFail(`${field}.playerId`, "required non-empty string.");
+  }
+  const name = v.playerName ?? v.name;
+  if (name !== undefined) checkPlayerName(name, `${field}.playerName`);
+}
+function checkScore(v, field = "payload.score") {
+  if (!isObj(v) || Object.keys(v).length === 0) {
+    throw payloadFail(field, "score object required.");
+  }
+  for (const [k, n] of Object.entries(v)) {
+    if (!Number.isInteger(n) || n < 0) {
+      throw payloadFail(`${field}.${k}`, "score must be a non-negative integer.");
+    }
+  }
+}
+function checkCell(v, field) {
+  const column = Array.isArray(v) ? v[0] : v?.column;
+  const row = Array.isArray(v) ? v[1] : v?.row;
+  if (!Number.isInteger(column) || column < 0 || column > 6
+      || !Number.isInteger(row) || row < 0 || row > 5) {
+    throw payloadFail(field, "cell needs column 0..6 and row 0..5.");
+  }
+}
+function checkWinningCells(v, field) {
+  if (!Array.isArray(v)) throw payloadFail(field, "array required.");
+  v.forEach((cell, i) => checkCell(cell, `${field}[${i}]`));
+}
+
+/** Design §6.4 game-state object. */
+export function validateDesignState(state, field = "payload.state") {
+  if (!isObj(state)) throw payloadFail(field, "state object required.");
+  reqInt(state, "gameNumber", 1, undefined, `${field}.gameNumber`);
+  reqInt(state, "stateVersion", 0, undefined, `${field}.stateVersion`);
+  const { board } = state;
+  if (typeof board !== "string" || board.length !== 42 || /[^012]/.test(board)) {
+    throw payloadFail(`${field}.board`, "board must be 42 chars of 0/1/2.");
+  }
+  const ones = [...board].filter((c) => c === "1").length;
+  const twos = [...board].filter((c) => c === "2").length;
+  if (Math.abs(ones - twos) > 1) {
+    throw payloadFail(`${field}.board`,
+      "piece counts differ by more than one; unreachable position.");
+  }
+  if (state.currentTurnPlayerId !== null
+      && (typeof state.currentTurnPlayerId !== "string"
+        || state.currentTurnPlayerId.length === 0)) {
+    throw payloadFail(`${field}.currentTurnPlayerId`,
+      "player id string or null required.");
+  }
+  if (!DESIGN_STATUSES.includes(state.status)) {
+    throw payloadFail(`${field}.status`,
+      `status must be one of ${DESIGN_STATUSES.join("/")}.`);
+  }
+  if (state.lastMove !== null) {
+    const m = state.lastMove;
+    if (!isObj(m)) throw payloadFail(`${field}.lastMove`, "object or null required.");
+    reqString(m, "moveId", `${field}.lastMove.moveId`);
+    reqString(m, "playerId", `${field}.lastMove.playerId`);
+    reqInt(m, "column", 0, 6, `${field}.lastMove.column`);
+    reqInt(m, "row", 0, 5, `${field}.lastMove.row`);
+  }
+  if (state.winnerPlayerId !== null
+      && (typeof state.winnerPlayerId !== "string"
+        || state.winnerPlayerId.length === 0)) {
+    throw payloadFail(`${field}.winnerPlayerId`, "player id string or null required.");
+  }
+  checkWinningCells(state.winningCells, `${field}.winningCells`);
+  if (state.endReason !== null && !DESIGN_END_REASONS.includes(state.endReason)) {
+    throw payloadFail(`${field}.endReason`,
+      `endReason must be null or one of ${DESIGN_END_REASONS.join("/")}.`);
+  }
+  if (state.status === "finished" && state.endReason === null) {
+    throw payloadFail(`${field}.endReason`, "finished game needs an endReason.");
+  }
+  if (["lobby", "playing", "paused_disconnected"].includes(state.status)
+      && state.endReason !== null) {
+    throw payloadFail(`${field}.endReason`,
+      "unfinished game must have endReason null.");
+  }
+  return state;
+}
+
+/** Validate payload against its design type (§6.3 table). */
+export function validateDesignPayload(env) {
+  validateDesignEnvelope(env);
+  const p = env.payload;
+  switch (env.type) {
+    case "HELLO": {
+      if (p.protocolVersion !== undefined
+          && p.protocolVersion !== PROTOCOL_VERSION) {
+        throw fail("message.version",
+          `Unsupported protocol version: ${p.protocolVersion}`);
+      }
+      checkPlayerName(p.playerName, "payload.playerName");
+      if (typeof p.joinCode !== "string" || !CODE_RE.test(p.joinCode)) {
+        throw payloadFail("payload.joinCode", "join code must be 6 digits.");
+      }
+      break;
+    }
+    case "WELCOME": {
+      if (reqString(p, "sessionId") !== env.sessionId) {
+        throw payloadFail("payload.sessionId",
+          "must match the envelope sessionId.");
+      }
+      reqString(p, "guestPlayerId");
+      checkPlayer(p.hostPlayer, "payload.hostPlayer");
+      checkPlayer(p.guestPlayer, "payload.guestPlayer");
+      if (typeof p.resumeToken !== "string" || p.resumeToken.length < 16) {
+        throw payloadFail("payload.resumeToken",
+          "resume token string of at least 16 chars required.");
+      }
+      break;
+    }
+    case "JOIN_REJECTED":
+      reqString(p, "reason");
+      break;
+    case "READY":
+      reqString(p, "playerId");
+      reqBool(p, "ready");
+      break;
+    case "GAME_START":
+      reqInt(p, "gameNumber", 1);
+      reqString(p, "startingPlayerId");
+      validateDesignState(p.state);
+      break;
+    case "MOVE_REQUEST":
+      reqString(p, "moveId");
+      reqInt(p, "column", 0, 6);
+      reqInt(p, "expectedStateVersion", 0);
+      break;
+    case "MOVE_APPLIED":
+      reqString(p, "moveId");
+      reqInt(p, "column", 0, 6);
+      reqInt(p, "row", 0, 5);
+      reqString(p, "playerId");
+      validateDesignState(p.state);
+      break;
+    case "MOVE_REJECTED":
+      reqString(p, "moveId");
+      if (!MOVE_REJECT_REASONS.includes(p.reason)) {
+        throw payloadFail("payload.reason",
+          `reason must be one of ${MOVE_REJECT_REASONS.join("/")}.`);
+      }
+      validateDesignState(p.state);
+      break;
+    case "STATE_REQUEST":
+      reqInt(p, "lastKnownStateVersion", 0);
+      break;
+    case "STATE_SNAPSHOT": {
+      validateDesignState(p.state);
+      const players = Array.isArray(p.players)
+        ? p.players
+        : isObj(p.players) ? Object.values(p.players) : null;
+      if (players === null || players.length !== 2) {
+        throw payloadFail("payload.players", "exactly two players required.");
+      }
+      players.forEach((pl, i) => checkPlayer(pl, `payload.players[${i}]`));
+      checkScore(p.score);
+      break;
+    }
+    case "RESIGN":
+    case "REMATCH_REQUEST":
+      reqString(p, "playerId");
+      break;
+    case "GAME_END": {
+      if (typeof p.result === "string") {
+        if (p.result.length === 0) {
+          throw payloadFail("payload.result", "non-empty result required.");
+        }
+      } else if (isObj(p.result)) {
+        if (p.result.winnerPlayerId !== undefined
+            && p.result.winnerPlayerId !== null
+            && typeof p.result.winnerPlayerId !== "string") {
+          throw payloadFail("payload.result.winnerPlayerId",
+            "player id string or null required.");
+        }
+        if (p.result.reason !== undefined
+            && !DESIGN_END_REASONS.includes(p.result.reason)) {
+          throw payloadFail("payload.result.reason",
+            `reason must be one of ${DESIGN_END_REASONS.join("/")}.`);
+        }
+      } else {
+        throw payloadFail("payload.result", "result string or object required.");
+      }
+      if (!DESIGN_END_REASONS.includes(p.reason)) {
+        throw payloadFail("payload.reason",
+          `reason must be one of ${DESIGN_END_REASONS.join("/")}.`);
+      }
+      checkWinningCells(p.winningCells, "payload.winningCells");
+      checkScore(p.score);
+      validateDesignState(p.state);
+      break;
+    }
+    case "REMATCH_RESPONSE":
+      reqString(p, "playerId");
+      reqBool(p, "accepted");
+      break;
+    case "PING":
+    case "PONG":
+      reqInt(p, "sequence", 0);
+      break;
+    case "RESUME_REQUEST": {
+      if (reqString(p, "sessionId") !== env.sessionId) {
+        throw payloadFail("payload.sessionId",
+          "must match the envelope sessionId.");
+      }
+      reqString(p, "playerId");
+      if (typeof p.resumeToken !== "string" || p.resumeToken.length < 16) {
+        throw payloadFail("payload.resumeToken",
+          "resume token string of at least 16 chars required.");
+      }
+      reqInt(p, "lastKnownStateVersion", 0);
+      break;
+    }
+    case "LEAVE":
+      reqString(p, "playerId");
+      reqString(p, "reason");
+      break;
+    case "ERROR":
+      reqString(p, "code");
+      reqString(p, "message");
+      if (p.inReplyTo !== undefined && p.inReplyTo !== null
+          && typeof p.inReplyTo !== "string") {
+        throw payloadFail("payload.inReplyTo", "message id string or null required.");
+      }
+      break;
+    default: // unreachable: validateDesignEnvelope already gated the type
+      throw fail("message.unknown_type", `Unknown message type: ${env.type}`);
+  }
+  return env;
+}
+
+/** Full design contract: envelope shape + per-type payload. */
+export function validateDesignMessage(env) {
+  return validateDesignPayload(env);
 }
