@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>NIKA — Connect Four (demo)</title>
+<style>
+:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;display:flex;justify-content:center}
+main{width:min(430px,100vw);min-height:100dvh;padding:20px;display:flex;flex-direction:column;gap:14px}
+h1{margin:.2em 0}.demo{background:#f59e0b;color:#111;padding:8px 10px;border-radius:8px;font-weight:600}
+button,input{font:inherit;padding:14px;border-radius:12px}button{cursor:pointer}
+.primary{background:#2563eb;color:#fff;border:0}.err{color:#dc2626;min-height:1.2em}
+.board{display:grid;grid-template-columns:repeat(7,1fr);gap:6px}
+.cell{aspect-ratio:1;border-radius:50%;border:2px solid #64748b;padding:0;background:transparent}
+.cell.host{background:#dc2626}.cell.guest{background:#eab308}.cell.win{outline:4px solid #22c55e}
+.cols{display:grid;grid-template-columns:repeat(7,1fr);gap:6px}.cols button{padding:8px 0}
+label{display:grid;gap:6px}input{border:1px solid #64748b;background:transparent;color:inherit}
+.row{display:flex;gap:10px}.row>*{flex:1}
+</style></head><body><main id="app" aria-live="polite"></main>
+<script type="module">
+import { initialUi, uiReduce, boardCells, statusText, DEMO_NOTICE } from "../src/ui-state.js";
+let ui = initialUi();
+const app = document.getElementById("app");
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function act(a){ ui = uiReduce(ui, a, Date.now()); render(); }
+function render(){
+  const err = ui.error ? `<p class="err">${esc(ui.error)}</p>` : `<p class="err"></p>`;
+  const demo = `<p class="demo">${esc(DEMO_NOTICE)}</p>`;
+  let h = "";
+  if (ui.screen === "splash") h = `<h1>NIKA</h1><p>Connect Four, two phones, one local network.</p>${demo}<button class="primary" data-a="splash_done">Start</button>`;
+  else if (ui.screen === "home") h = `<h1>NIKA</h1>${demo}
+    <button class="primary" data-a="open_create">Create game</button>
+    <button data-a="open_join">Join game</button>
+    <button data-a="open_howto">How to play</button>`;
+  else if (ui.screen === "create" || ui.screen === "join") {
+    const create = ui.screen === "create";
+    h = `<h1>${create ? "Create" : "Join"} game</h1>${demo}${err}
+    <label>Your name<input id="name" maxlength="20" value="${esc(ui.name)}" autocomplete="off"></label>
+    <label>6-digit code<input id="code" inputmode="numeric" maxlength="6" value="${create ? String(Math.floor(100000+Math.random()*900000)) : ""}"></label>
+    <button class="primary" id="go">${create ? "Create lobby" : "Join lobby"}</button>
+    <button data-a="back">Back</button>`;
+  }
+  else if (ui.screen === "lobby") h = `<h1>Lobby</h1>${demo}
+    <p>Code: <strong>${esc(ui.joinCode)}</strong> · You are ${esc(ui.role)} (${esc(ui.name)})</p>
+    <p>${esc(statusText(ui))}</p>
+    <div class="row"><button data-ready="host" ${ui.ready.host?"disabled":""}>Host ready</button>
+    <button data-ready="guest" ${ui.ready.guest?"disabled":""}>Guest ready</button></div>
+    <button data-a="back">Leave</button>`;
+  else if (ui.screen === "game" || ui.screen === "result") {
+    const cells = boardCells(ui).map(c =>
+      `<button class="cell ${c.player??""} ${c.winning?"win":""}" data-col="${c.column}" aria-label="column ${c.column+1} ${c.player??"empty"}"></button>`).join("");
+    const cols = [0,1,2,3,4,5,6].map(c => `<button data-col="${c}" aria-label="drop in column ${c+1}">▼</button>`).join("");
+    h = `<h1>Connect Four</h1>${demo}<p>${esc(statusText(ui))}</p>${err}
+      <div class="cols">${cols}</div><div class="board">${cells}</div>`;
+    if (ui.screen === "game") h += ui.resignConfirm
+      ? `<p>Resign this game?</p><div class="row"><button data-a="resign">Yes, resign</button><button data-a="resign_cancel">Cancel</button></div>`
+      : `<button data-a="resign_ask">Resign</button>`;
+    else h += ui.match.rematchProposedBy
+      ? `<p>Rematch proposed.</p><div class="row"><button class="primary" id="rematch-yes">Accept rematch</button><button id="rematch-no">Decline</button></div>`
+      : `<button class="primary" data-a="rematch_propose">Propose rematch</button><button data-a="home">Home</button>`;
+  }
+  else if (ui.screen === "howto") h = `<h1>How to play</h1>
+    <p>Drop discs into columns. First to connect four horizontally, vertically or diagonally wins. Host is red ●, guest is yellow ●. No turn timer. Resign any time (with confirmation). If a phone disconnects, there is a 120-second grace period to reconnect.</p>
+    <button data-a="back">Back</button>`;
+  app.innerHTML = h;
+  app.querySelectorAll("[data-a]").forEach(b => b.onclick = () => act({ type: b.dataset.a }));
+  app.querySelectorAll("[data-ready]").forEach(b => b.onclick = () => act({ type: "ready", player: b.dataset.ready }));
+  app.querySelectorAll("[data-col]").forEach(b => b.onclick = () => act({ type: "move", column: Number(b.dataset.col) }));
+  const go = document.getElementById("go");
+  if (go) go.onclick = () => act({ type: ui.screen, name: document.getElementById("name").value, code: document.getElementById("code").value });
+  const ry = document.getElementById("rematch-yes"), rn = document.getElementById("rematch-no");
+  if (ry) ry.onclick = () => act({ type: "rematch_respond", accept: true });
+  if (rn) rn.onclick = () => act({ type: "rematch_respond", accept: false });
+}
+render();
+</script></body></html>
