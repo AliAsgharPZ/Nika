@@ -23,11 +23,13 @@ export function matchMove(s,player,column,now){
   if(player!==s.turn) throw fail("game.not_your_turn","Not your turn.");
   const game=applyConnectFourMove(s.game,{column},player);
   const result=game.status==="won"?{winner:player,reason:"won"}:game.status==="draw"?{winner:null,reason:"draw"}:null;
-  return {...s,game,turn:other(player),turnDeadline:null,starter:"host",score:{host:0,guest:0},result};
+  const score=result?.winner?{...s.score,[result.winner]:s.score[result.winner]+1}:s.score;
+  return {...s,game,turn:other(player),turnDeadline:null,score,result};
 }
 export function resign(s,player){
   if(s.result) throw fail("game.finished","Match finished.");
-  return {...s,result:{winner:other(player),reason:"resign"}};
+  const winner=other(player);
+  return {...s,score:{...s.score,[winner]:s.score[winner]+1},result:{winner,reason:"resign"}};
 }
 export function proposeRematch(s,player){
   if(!s.result) throw fail("game.playing","Rematch only after finish.");
